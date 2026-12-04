@@ -25,7 +25,12 @@ let stream=null,track=null,active=false,opening=false,token=0,raf=0,lastDecode=0
 let lastId='',lastIdAt=0,count=0,audio=null,torchOn=false,flashTimer=null;
 const MAX_FAST=1000,MAX_DETAIL=1800;
 function state(s){el('state').textContent=s}
-function result(s,kind=''){if(!kind||kind==='busy')el('identity').hidden=true;el('result').textContent=s;el('result').className=kind;const v=el('cameraView');if(kind){v.dataset.kind=kind;v.querySelector('.scan-confirm span').textContent=({ok:'✓',warn:'!',err:'×',busy:'◌'})[kind]||'!'}else delete v.dataset.kind;}
+// Display durations in milliseconds; processing has no visual reset timer.
+const RESULT_DISPLAY_MS = {ok:2000,out:2000,warn:3000,err:4000,unconfirmed:5000};
+let resultResetTimer=null;
+function cancelResultReset(){clearTimeout(resultResetTimer);resultResetTimer=null;}
+function result(s,kind=''){
+ cancelResultReset();if(!kind||kind==='busy')el('identity').hidden=true;el('result').textContent=s;el('result').className=kind;const v=el('cameraView');if(kind){v.dataset.kind=kind;v.querySelector('.scan-confirm span').textContent=({ok:'✓',warn:'!',err:'×',busy:'◌'})[kind]||'!'}else delete v.dataset.kind;}
 function diagnostic(s){el('diag').textContent=s}
 function errorText(e){return e?.message||String(e)}
 function playTone(){try{if(!audio){const C=window.AudioContext||window.webkitAudioContext;if(!C)return;audio=new C()}if(audio.state==='suspended')audio.resume().catch(()=>{});const osc=audio.createOscillator(),gain=audio.createGain();osc.frequency.value=880;gain.gain.value=.045;osc.connect(gain);gain.connect(audio.destination);osc.start();osc.stop(audio.currentTime+.09)}catch(_){}}
@@ -65,10 +70,24 @@ function showIdentity(id,r){
  el('employeeMeta').textContent=['ID: '+(r?.employee_id||id),r?.department].filter(Boolean).join(' · ');
  el('identity').hidden=false;
 }
+function scheduleResultReset(){
+ cancelResultReset();
+ const kind=el('result').className;
+ const delay=el('result').textContent.startsWith('Not confirmed:')?RESULT_DISPLAY_MS.unconfirmed:RESULT_DISPLAY_MS[kind];
+ if(!active||!delay)return;
+ const mine=token;
+ resultResetTimer=setTimeout(()=>{
+   resultResetTimer=null;
+   if(!active||pending||mine!==token)return;
+   el('employeeName').textContent='';
+   el('employeeMeta').textContent='';
+   result('Ready to scan');
+ },delay);
+}
 async function onCode(raw){
  const id=String(raw??'').trim().toUpperCase();if(!id||pending||!active)return;
  const now=Date.now();if((recent.get(id)||0)>now)return;
- recent.set(id,now+8000);pending=true;el('loadingTrack').classList.add('active');result('Verifying QR · '+id+'…','busy');
+ recent.set(id,now+8000);pending=true;el('stop').disabled=true;el('camera').disabled=true;el('loadingTrack').classList.add('active');result('Verifying QR · '+id+'…','busy');
  try{const r=await postLunch(id);const code=r?.code||'UNKNOWN';
    showIdentity(id,r);
    if(r?.success&&code==='REQUEST_CREATED'){count++;el('count').textContent='Registered: '+count;result('✓ '+(r.request_type||'Lunch')+' registered','ok');playTone();if(navigator.vibrate)navigator.vibrate(65)}
@@ -76,11 +95,11 @@ async function onCode(raw){
    else{result(r?.message||'Request not accepted','err')}
    logResult(id,[r?.employee_name||r?.employee,r?.message||code].filter(Boolean).join(' — '))
  }catch(e){showIdentity(id,null);result('Not confirmed: '+e.message,'err');logResult(id,'NOT CONFIRMED — '+e.message)}
- finally{pending=false;el('loadingTrack').classList.remove('active');const t=Date.now();for(const [k,v] of recent)if(v<t)recent.delete(k)}
+ finally{pending=false;el('stop').disabled=!active;el('camera').disabled=false;el('loadingTrack').classList.remove('active');const t=Date.now();for(const [k,v] of recent)if(v<t)recent.delete(k);scheduleResultReset()}
 }
 
 async function listCameras(){if(!navigator.mediaDevices?.enumerateDevices)return;try{const all=await navigator.mediaDevices.enumerateDevices(),cameras=all.filter(d=>d.kind==='videoinput'),select=el('camera'),old=select.value;select.replaceChildren(new Option('Automatic rear camera (recommended)',''));for(const d of cameras)select.add(new Option(d.label||'Camera '+select.length,d.deviceId));if([...select.options].some(o=>o.value===old))select.value=old}catch(e){diagnostic('Camera enumeration: '+errorText(e))}}
-function release(){clearTimeout(flashTimer);flashTimer=null;el('cameraView').classList.remove('scan-success');active=false;cancelAnimationFrame(raf);raf=0;const old=stream;stream=null;track=null;torchOn=false;el('torch').disabled=true;el('torch').textContent='Flashlight';el('zoomWrap').hidden=true;video.pause();video.srcObject=null;if(old)old.getTracks().forEach(t=>t.stop());}
+function release(){cancelResultReset();clearTimeout(flashTimer);flashTimer=null;el('cameraView').classList.remove('scan-success');active=false;cancelAnimationFrame(raf);raf=0;const old=stream;stream=null;track=null;torchOn=false;el('torch').disabled=true;el('torch').textContent='Flashlight';el('zoomWrap').hidden=true;video.pause();video.srcObject=null;if(old)old.getTracks().forEach(t=>t.stop());}
 async function stop(){token++;release();state('Stopped');result('Camera stopped');el('start').disabled=false;el('stop').disabled=true}
 async function openStream(selected){const base={width:{ideal:1920},height:{ideal:1080},frameRate:{ideal:30,max:30}};
 const options=selected?[{...base,deviceId:{exact:selected}}]:[
@@ -114,7 +133,7 @@ const pixels=ctx.getImageData(0,0,canvas.width,canvas.height);const hit=jsQR(pix
 // this reduces search area and can improve detection in some frames.
 if(detailed){const cw=Math.round(canvas.width*.66),ch=Math.round(canvas.height*.66),x=Math.round((canvas.width-cw)/2),y=Math.round((canvas.height-ch)/2);const center=ctx.getImageData(x,y,cw,ch);const second=jsQR(center.data,cw,ch,{inversionAttempts:'dontInvert'});if(second?.data)onCode(second.data)}
 }
-async function scanLoop(time){if(!active)return;const mine=token;if(!pending&&time-lastDecode>=95){lastDecode=time;try{await decodeFrame()}catch(e){console.warn('Decode frame:',e)}}if(active&&mine===token)raf=requestAnimationFrame(scanLoop)}
+async function scanLoop(time){if(!active)return;const mine=token;if(!pending&&!el('settingsDialog').open&&!el('historyDialog').open&&time-lastDecode>=95){lastDecode=time;try{await decodeFrame()}catch(e){console.warn('Decode frame:',e)}}if(active&&mine===token)raf=requestAnimationFrame(scanLoop)}
 el('settingsOpen').onclick=()=>el('settingsDialog').showModal();el('historyOpen').onclick=()=>el('historyDialog').showModal();
 el('start').addEventListener('click',start);el('stop').addEventListener('click',stop);
 el('camera').addEventListener('change',async()=>{if(opening)return;if(active){await stop();await start()}});
